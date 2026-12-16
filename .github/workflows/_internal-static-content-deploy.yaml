@@ -1,0 +1,223 @@
+name: Static Content Deploy Test
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - 'setup-di-compile/**'
+      - 'static-content-deploy/**'
+      - 'setup-magento/**'
+      - '_test/demo-package/**'
+      - '_test/setup-di-compile-broken-di/**'
+      - '.github/workflows/_internal-static-content-deploy.yaml'
+      - '!**/*.md'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'setup-di-compile/**'
+      - 'static-content-deploy/**'
+      - 'setup-magento/**'
+      - '_test/demo-package/**'
+      - '_test/setup-di-compile-broken-di/**'
+      - '.github/workflows/_internal-static-content-deploy.yaml'
+      - '!**/*.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-content-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helper-regressions:
+    if: "!startsWith(github.head_ref, 'release-please')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: simplexml
+          coverage: none
+      - name: Verify validation, build configuration and installed-store preservation
+        run: node --test static-content-deploy/test/deploy.mjs
+
+  extension-without-database:
+    if: "!startsWith(github.head_ref, 'release-please')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./setup-magento
+        id: magento
+        with:
+          mode: extension
+          php-version: '8.4'
+          tools: composer:v2
+          magento_version: magento/project-community-edition:2.4.8-p3
+
+      - name: Install demo extension
+        working-directory: ${{ steps.magento.outputs.path }}
+        env:
+          COMPOSER_MIRROR_PATH_REPOS: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          composer config repositories.local path ../_test/demo-package
+          composer require 'mage-os/magento2-demo-package:@dev' --no-update
+          composer install --no-interaction --no-progress
+          test ! -L vendor/mage-os/magento2-demo-package
+          test -f vendor/mage-os/magento2-demo-package/view/frontend/templates/demo.phtml
+          test ! -f app/etc/env.php
+          test ! -d generated/code
+          test ! -d pub/static/frontend
+
+      - name: Compile without a database
+        uses: ./setup-di-compile
+        with:
+          path: ${{ steps.magento.outputs.path }}
+
+      - name: Deploy both locales without a database
+        uses: ./static-content-deploy
+        with:
+          path: ${{ steps.magento.outputs.path }}
+          locales: 'en_US de_DE'
+
+      - name: Assert generated artifacts and enabled extension
+        working-directory: ${{ steps.magento.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d generated/code
+          test -d pub/static/frontend
+          test -f pub/static/frontend/Magento/luma/en_US/css/styles-m.css
+          test -f pub/static/frontend/Magento/luma/de_DE/css/styles-m.css
+          php bin/magento module:status --enabled | grep -Fx 'Graycore_DemoPackage'
+          php <<'PHP'
+          <?php
+          $config = require 'app/etc/config.php';
+          if (($config['modules']['Graycore_DemoPackage'] ?? 0) !== 1) {
+              exit(1);
+          }
+          PHP
+          echo 'Verified generated code, both Luma locales and enabled demo module.'
+
+      - name: Snapshot before invalid jobs
+        working-directory: ${{ steps.magento.outputs.path }}
+        env:
+          ACTION_PATH: ${{ github.workspace }}/static-content-deploy
+        shell: bash
+        run: bash "$ACTION_PATH/test/snapshot.sh" > "$RUNNER_TEMP/static-invalid.before"
+
+      - name: Invalid jobs must fail
+        id: invalid
+        continue-on-error: true
+        uses: ./static-content-deploy
+        with:
+          path: ${{ steps.magento.outputs.path }}
+          jobs: 'invalid'
+
+      - name: Assert invalid jobs error and installed-store preservation
+        working-directory: ${{ steps.magento.outputs.path }}
+        env:
+          INVALID_OUTCOME: ${{ steps.invalid.outcome }}
+          ACTION_PATH: ${{ github.workspace }}/static-content-deploy
+          STATIC_CONTENT_JOBS: invalid
+          STATIC_CONTENT_LOCALES: en_US
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$INVALID_OUTCOME" = failure
+          bash "$ACTION_PATH/test/snapshot.sh" > "$RUNNER_TEMP/static-invalid.after"
+          cmp "$RUNNER_TEMP/static-invalid.before" "$RUNNER_TEMP/static-invalid.after"
+          echo 'Verified invalid jobs left pub/static and config.php unchanged.'
+          if bash "$ACTION_PATH/deploy.sh" > invalid-jobs.log 2>&1; then
+            echo 'Invalid jobs unexpectedly accepted' >&2
+            exit 1
+          fi
+          cat invalid-jobs.log
+          grep -Fx '::error::jobs must be a positive integer between 1 and 32.' invalid-jobs.log
+          installed_root="$(mktemp -d)"
+          mkdir -p "$installed_root/app/etc"
+          cp app/etc/config.php "$installed_root/app/etc/config.php"
+          cp app/etc/config.php "$installed_root/config.before.php"
+          printf "<?php return ['db' => []];\n" > "$installed_root/app/etc/env.php"
+          php "$ACTION_PATH/static-content-config.php" "$installed_root" > installed-config.log
+          cat installed-config.log
+          grep -Fx 'Static deployment: using existing database/install configuration; skipping config helper.' installed-config.log
+          cmp "$installed_root/config.before.php" "$installed_root/app/etc/config.php"
+          echo 'Verified installed-store config.php is byte-identical.'
+
+      - name: Add broken DI fixture
+        working-directory: ${{ steps.magento.outputs.path }}
+        env:
+          FIXTURE_PATH: ${{ github.workspace }}/_test/setup-di-compile-broken-di
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/code/Graycore
+          cp -R "$FIXTURE_PATH" app/code/Graycore/BrokenDi
+          php bin/magento module:enable --all
+          php bin/magento module:status --enabled | grep -Fx 'Graycore_BrokenDi'
+
+      - name: Snapshot before broken DI compilation
+        working-directory: ${{ steps.magento.outputs.path }}
+        env:
+          ACTION_PATH: ${{ github.workspace }}/static-content-deploy
+        shell: bash
+        run: bash "$ACTION_PATH/test/snapshot.sh" > "$RUNNER_TEMP/static-broken.before"
+
+      - name: Broken DI must fail compilation
+        id: broken
+        continue-on-error: true
+        uses: ./setup-di-compile
+        with:
+          path: ${{ steps.magento.outputs.path }}
+
+      - name: Assert compilation fails naming the missing class
+        if: always() && steps.broken.outcome != 'skipped'
+        working-directory: ${{ steps.magento.outputs.path }}
+        env:
+          COMPILE_OUTCOME: ${{ steps.broken.outcome }}
+          ACTION_PATH: ${{ github.workspace }}/static-content-deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$COMPILE_OUTCOME" = failure
+          bash "$ACTION_PATH/test/snapshot.sh" > "$RUNNER_TEMP/static-broken.after"
+          cmp "$RUNNER_TEMP/static-broken.before" "$RUNNER_TEMP/static-broken.after"
+          echo 'Verified broken DI left pub/static and config.php unchanged.'
+          if php bin/magento setup:di:compile > broken-di.log 2>&1; then
+            cat broken-di.log
+            echo 'Broken DI unexpectedly compiled successfully' >&2
+            exit 1
+          fi
+          cat broken-di.log
+          grep -F 'Graycore\BrokenDi\Model\MissingImplementation' broken-di.log
+
+      - name: Assert no database was configured
+        if: always() && steps.magento.outcome == 'success'
+        working-directory: ${{ steps.magento.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          php <<'PHP'
+          <?php
+          $config = is_file('app/etc/env.php') ? require 'app/etc/env.php' : [];
+          if (array_key_exists('db', $config) || array_key_exists('install', $config)) {
+              fwrite(STDERR, "Unexpected database/install configuration\n");
+              exit(1);
+          }
+          echo "Verified env.php has neither db nor install.\n";
+          PHP

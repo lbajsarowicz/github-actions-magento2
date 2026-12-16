@@ -4,6 +4,8 @@ A GitHub Action that enables all Magento modules and runs `bin/magento setup:di:
 
 The caller is responsible for checkout, PHP/composer setup, and `composer install`. This action only performs the compilation step.
 
+To deploy assets after compilation, call [Static Content Deploy](../static-content-deploy/README.md) as a separate step.
+
 ## Inputs
 
 | Input  | Required | Default | Description                                                        |

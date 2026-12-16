@@ -1,0 +1,33 @@
+name: "Magento static content deployment"
+author: "Graycore"
+description: "Deploy static content for a prepared Magento root, including builds without a database."
+
+inputs:
+  path:
+    required: false
+    default: "."
+    description: "Path to the Magento root directory."
+  locales:
+    required: false
+    default: "en_US"
+    description: "Whitespace-separated locales matching ^[a-z]{2,3}(_[A-Za-z]{2,4})*$."
+  jobs:
+    required: false
+    default: "4"
+    description: "Number of parallel deployment jobs, from 1 to 32."
+
+runs:
+  using: composite
+  steps:
+    - name: Deploy static content
+      working-directory: ${{ inputs.path }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        STATIC_CONTENT_LOCALES: ${{ inputs.locales }}
+        STATIC_CONTENT_JOBS: ${{ inputs.jobs }}
+      run: bash "$ACTION_PATH/deploy.sh"
+
+branding:
+  icon: "package"
+  color: "orange"
