@@ -64,6 +64,8 @@ The first job, `compute_matrix`, produces the list of Magento versions to test, 
 
 Results show up in the checks of each pull request and in the repository's Actions tab.
 
+For a summary table in a custom workflow, use the standalone [Check Report action](../../check-report/README.md); this reusable workflow does not collect report rows automatically.
+
 If your extension has no unit or integration tests yet, turn those checks off, see [Configuration](#configuration).
 
 > [!IMPORTANT]
